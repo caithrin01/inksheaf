@@ -17,6 +17,7 @@ const WINDOW_DAYS = 366;
 import { summarizeArchive } from "../lib/preview-summary.js";
 import { PREVIEW_SCHEMA_VERSION, publicationFromArchive, publicationFromHomepage, publicationLogo, publicationLabel } from "../lib/publication-identity.js";
 import { planEdition } from "../lib/editor.js";
+import { archivePager } from "../lib/substack-archive.js";
 import { spend, ipKey, LIMITS } from "../lib/quota.js";
 import { editionWindow } from "../lib/edition-window.js";
 
@@ -98,6 +99,7 @@ export function parseHost(raw) {
 
 export async function fetchArchive(host, env) {
   const posts = [];
+  const pager = archivePager();
   /* The summary keeps its trailing-year cutoff (the batteries compare against it); the read
      itself reaches back to the edition window's start (four completed quarters, up to 15
      months) so the editor sees every post it may bind. */
@@ -115,7 +117,7 @@ export async function fetchArchive(host, env) {
   for (let offset = 0; offset < MAX_POSTS; ) {
     let page;
     {
-      const direct = await fetchDirectArchive(host, offset);
+      const direct = await fetchDirectArchive(host, offset, pager);
       if (direct.redirect) {
         const nextHost = parseHost(direct.redirect.startsWith("http")
           ? direct.redirect : `https://${host}${direct.redirect}`);
@@ -249,12 +251,14 @@ export async function fetchArchive(host, env) {
    relay_slow (relay answers after 20 s), editor_fail (the editor throws). */
 let FAULT = null;
 export function armFault(env) { FAULT = env && env.FAULT_SWITCH === "1" ? (env.FAULT || null) : null; return FAULT; }
-async function fetchDirectArchive(host, offset) {
+async function fetchDirectArchive(host, offset, pager = archivePager()) {
   if (FAULT === "direct_fail") return { ok: false, status: 503, retryable: true };
+  const url = pager.url(host, offset);
+  if (!url) return { ok: true, page: [] };   // no cursor continues here: the archive has ended
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS);
   try {
-    const r = await fetch(`https://${host}/api/v1/archive?sort=new&offset=${offset}&limit=25`, {
+    const r = await fetch(url, {
       redirect: "manual", signal: ctl.signal,
       headers: { accept: "application/json", "user-agent": "inksheaf-preview/1.0 (+https://inksheaf.pages.dev)" },
     });
@@ -263,8 +267,8 @@ async function fetchDirectArchive(host, offset) {
     // A public archive can refuse one server's egress address with 403. That is
     // not evidence of a mistyped publication; use the existing bounded relay.
     if (!r.ok) return { ok: false, status: r.status, retryable: r.status === 403 || r.status === 429 || r.status >= 500 };
-    const value = JSON.parse(await readLimitedText(r));
-    return Array.isArray(value) ? { ok: true, page: value } : { ok: false, status: 502 };
+    const page = pager.note(host, offset, JSON.parse(await readLimitedText(r)));
+    return page ? { ok: true, page } : { ok: false, status: 502 };
   } catch { clearTimeout(timer); return { ok: false, retryable: true, status: 502, threw: true }; }
 }
 

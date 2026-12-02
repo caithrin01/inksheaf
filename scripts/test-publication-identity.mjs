@@ -38,7 +38,8 @@ globalThis.fetch = async (url, options) => {
   assert.equal(options.redirect, 'manual');
   if (u.pathname === '/') return homeResponse(options);
   assert.equal(u.pathname, '/api/v1/archive', 'tests must not use the relay or an external model');
-  return new Response(JSON.stringify(u.searchParams.get('offset') === '0' ? currentPosts : []));
+  // Substack's cursor-paged archive (2026-12-01): the first page has no cursor; one page here
+  return new Response(JSON.stringify(u.searchParams.has('cursor') ? { posts: [], nextCursor: null } : { posts: currentPosts, nextCursor: null }));
 };
 try {
   let identity = await resolvePublicationIdentity([post], host);

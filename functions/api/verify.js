@@ -5,6 +5,7 @@ import { prepareOutboundEmail, runtimeMode } from '../lib/runtime.js';
 import { parseHost, readLimitedText } from './preview.js';
 import { publicationFromArchive, publicationFromHomepage } from '../lib/publication-identity.js';
 import { confirmReservation, confirmationPage, verificationPage } from '../lib/verification.js';
+import { archiveRows, archiveUrl } from '../lib/substack-archive.js';
 
 export async function onRequest({ request, env, waitUntil }) {
   const url = new URL(request.url);
@@ -101,10 +102,10 @@ async function subdomainOf(host, env) {
   if (/^[a-z0-9][a-z0-9-]*\.substack\.com$/.test(host)) return host.split('.')[0];
   const valid = pub => /^[a-z0-9][a-z0-9-]*$/.test(pub?.subdomain || '') ? pub.subdomain.toLowerCase() : null;
   try {
-    const response = await fetch(`https://${host}/api/v1/archive?sort=new&limit=3`, { redirect: 'manual', signal: AbortSignal.timeout(5000), headers: { accept: 'application/json' } });
+    const response = await fetch(archiveUrl(host, { limit: 3 }), { redirect: 'manual', signal: AbortSignal.timeout(5000), headers: { accept: 'application/json' } });
     if (response.ok) {
       const posts = JSON.parse(await readLimitedText(response));
-      const sub = valid(publicationFromArchive(Array.isArray(posts) ? posts : [], host));
+      const sub = valid(publicationFromArchive(archiveRows(posts) || [], host));
       if (sub) return sub;
     }
   } catch { /* Try the publication homepage next. */ }

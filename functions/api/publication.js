@@ -2,6 +2,7 @@
 import { parseHost, resolvePublicationIdentity, identityFromPublication, readLimitedText } from './preview.js';
 import { PREVIEW_SCHEMA_VERSION, publicationFromArchive, publicationLogo } from '../lib/publication-identity.js';
 import { spend, ipKey } from '../lib/quota.js';
+import { archiveRows, archiveUrl } from '../lib/substack-archive.js';
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { 'content-type': 'application/json', 'cache-control': status === 200 ? 'public, max-age=3600' : 'no-store' }
@@ -47,7 +48,7 @@ export async function onRequest({ request, env, waitUntil }) {
 }
 
 async function firstPage(host, env) {
-  let url = `https://${host}/api/v1/archive?sort=new&offset=0&limit=10`;
+  let url = archiveUrl(host, { limit: 10 });
   if (env.ARCHIVE_RELAY_TOKEN) {
     const encoder = new TextEncoder();
     const key = await crypto.subtle.importKey('raw', encoder.encode(env.ARCHIVE_RELAY_TOKEN), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -58,7 +59,6 @@ async function firstPage(host, env) {
     const r = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(6000),
       headers: { accept: 'application/json', 'user-agent': 'inksheaf-preview/1.0 (+https://inksheaf.com)' } });
     if (!r.ok) return [];
-    const value = JSON.parse(await readLimitedText(r));
-    return Array.isArray(value) ? value : [];
+    return archiveRows(JSON.parse(await readLimitedText(r))) || [];
   } catch { return []; }
 }
