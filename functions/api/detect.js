@@ -5,6 +5,7 @@
 import { parseHost } from "./preview.js";
 import { spend, ipKey, LIMITS } from "../lib/quota.js";
 import { hmacHex } from "../lib/press-dispatch.js";
+import { archiveRows, archiveUrl } from "../lib/substack-archive.js";
 const RELAY_ARCHIVE = "https://caithrin--inksheaf-archive-relay-archive.modal.run";
 
 const UA = { "user-agent": "Inksheaf/1.0 (+https://inksheaf.com)", accept: "application/json" };
@@ -19,7 +20,7 @@ export async function detectSubstack(host, { fetchImpl = fetch, timeoutMs = 4000
   };
   const tryHost = async h => {
     let r;
-    try { r = await fetchImpl(`https://${h}/api/v1/archive?sort=new&offset=0&limit=1`, { headers: UA, redirect: "follow", signal: AbortSignal.timeout(timeoutMs) }); }
+    try { r = await fetchImpl(archiveUrl(h, { limit: 1 }), { headers: UA, redirect: "follow", signal: AbortSignal.timeout(timeoutMs) }); }
     catch (e) { return { state: e?.name === "TimeoutError" ? "unknown" : "no_site" }; }
     // Substack refuses some server addresses (403); the signed relay reads from elsewhere.
     if ((r.status === 403 || r.status === 429) && relay) {
@@ -31,8 +32,8 @@ export async function detectSubstack(host, { fetchImpl = fetch, timeoutMs = 4000
     // A refusal or an upstream error says nothing about the address typed.
     if (r.status === 403 || r.status === 429 || r.status >= 500) return { state: "unknown", status: r.status };
     if (!r.ok) return { state: "not_substack", status: r.status };
-    let list; try { list = await r.json(); } catch { return { state: "not_substack" }; }
-    if (!Array.isArray(list)) return { state: "not_substack" };
+    let list; try { list = archiveRows(await r.json()); } catch { return { state: "not_substack" }; }
+    if (!list) return { state: "not_substack" };
     let finalHost = h; try { finalHost = new URL(r.url).hostname || h; } catch {}
     return named(list, finalHost);
   };

@@ -17,6 +17,7 @@ import { coverMarkup, coverStyle, designSelection, validDesign } from "../functi
 import { normalizeUrl, linkCode, SHORT_HOST } from "../functions/lib/links.js";
 import { transformComponents } from "./lib/components.mjs";
 import { ruleCut, inferredOwnDomains } from "../functions/lib/cuts.js";
+import { archivePager } from "../functions/lib/substack-archive.js";
 import { extractBrand, contrastHex } from "./brand-lift.mjs";
 
 const RAW = process.argv[2] || "https://www.caithrin.com";
@@ -83,10 +84,16 @@ if (!FIXTURE)
 // Page by the count received: Substack's first page answers 23 for limit=25 and offset counts
 // posts, so a fixed stride of 25 skipped posts 23 and 24 of every archive (found 2026-09-01
 // on the caithrin edition: the plan named 23 posts, the build found 21).
-for (let offset = 0; ; ) {
-  const page = await j(`https://${host}/api/v1/archive?sort=new&offset=${offset}&limit=25`,()=>(relayed.archive++,relay.archive(host,offset)));
-  offset += Array.isArray(page) ? page.length : 25;
+// Since late November 2026 the archive pages by cursor (offset answers 400); the pager keeps the
+// count-based loop and follows the cursor. The relay keeps its own offset interface.
+for (let offset = 0, pager = archivePager(); ; ) {
+  const url = pager.url(host, offset);
+  let fromRelay = false;
+  const viaRelay = () => (fromRelay = true, relayed.archive++, relay.archive(host, offset));
+  const raw = url ? await j(url, viaRelay) : (relay && offset ? await viaRelay() : null);
+  const page = fromRelay ? raw : pager.note(host, offset, raw);
   if (!Array.isArray(page) || !page.length) break;
+  offset += page.length;
   listing.push(...page);
   /* stop when the read has what it needs: every planned post, or the window's start, or a
      daily letter's fifteen months (about 1,500 rows); never at an arbitrary 400 */

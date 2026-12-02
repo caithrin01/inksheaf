@@ -2,7 +2,7 @@
 
 Cloudflare egress is rate-limited by Substack, so the Pages Function uses this only after its
 direct request fails. The relay exposes one fixed read-only path, validates the response as a JSON
-array. The separate sample endpoint reads one signed, identified public post;
+archive page (the old list or the cursor-paged {posts, nextCursor}). The separate sample endpoint reads one signed, identified public post;
 archive responses still omit bodies.
 """
 
@@ -24,8 +24,8 @@ app = modal.App("inksheaf-archive-relay")
 results = modal.Dict.from_name("inksheaf-relay-results", create_if_missing=True)
 RESULT_TTL = 600
 RESULT_SCHEMA = 2  # include the publication's original logo in slim identity metadata
-PAGE_BATCH = 4          # concurrent archive pages per batch (GCP egress; measured clean)
-BATCH_PAUSE = 0.25
+PAGE_PAUSE = 0.1        # between sequential cursor pages (GCP egress)
+CURSOR_TTL = 600        # remembered cursors let offset-addressed page reads resume
 image = modal.Image.debian_slim(python_version="3.12").pip_install("fastapi")
 MAX_BYTES = 2_000_000
 HOST = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
@@ -98,7 +98,7 @@ def archive(host: str, offset: int = 0, sig: str = "", mode: str = "page", cold:
                 pass
         # a daily letter needs about 1,100 posts to cover fifteen months (HCR: 723 posts reached
         # only 2025-11-05 at the old 700 cap, 2026-09-01)
-        combined, complete = read_archive(lambda off: fetch_page(host, off, HTTPException), cutoff, max_offset=1800 if since else 700)
+        combined, complete = read_archive(lambda cur: fetch_page(host, cur, HTTPException), cutoff, max_offset=1800 if since else 700)
         combined = [slim(p) for p in combined]
         body = json.dumps(combined).encode()
         # a fifteen-month daily letter is about 1,500 slim rows; the 2 MB page cap does not
@@ -114,7 +114,7 @@ def archive(host: str, offset: int = 0, sig: str = "", mode: str = "page", cold:
                                  "X-Archive-Complete": "1" if complete else "0",
                                  "X-Relay-Result": "read"})
 
-    body = json.dumps(fetch_page(host, offset, HTTPException)).encode()
+    body = json.dumps(page_at(host, offset, HTTPException)).encode()
     return Response(content=body, media_type="application/json",
                     headers={"Cache-Control": "private, max-age=300"})
 
@@ -128,43 +128,70 @@ def _post_ms(page):
         return None
 
 
-def read_archive(fetch, cutoff_ms, batch_size=PAGE_BATCH, pause=BATCH_PAUSE, max_offset=700):
+def read_archive(fetch, cutoff_ms, pause=PAGE_PAUSE, max_offset=700):
     """Read archive pages back to cutoff_ms. Returns (posts, complete).
 
-    Substack's offset counts posts, and a page can come back shorter than the limit asked
-    for: since at least 2026-09-01 the first page answers 23 for limit=25 on every
-    publication measured, while offset=23 continues cleanly. Reading fixed offsets
-    0, 25, 50 skipped two real posts per archive (random battery, 14 of 30 hosts, all +2).
-    So the first page is read alone and every later batch starts at the count read so far;
-    a short page inside a batch discards the pages after it and resyncs from its end.
+    fetch(cursor) -> (rows, next_cursor). Since late November 2026 Substack's archive API pages
+    by an opaque cursor (offset is refused with HTTP 400), so pages are read one after another,
+    each continuing from the cursor the last one gave. A page can be shorter than the limit
+    asked for; the cursor, not a count, says where the next one starts.
     """
     import time as _t
-    from concurrent.futures import ThreadPoolExecutor
-    combined, next_off, done = [], 0, False
-
-    def take(off, page):
-        nonlocal next_off, done
-        if not page:
-            done = True
-            return False
-        combined.extend(page)
-        next_off = off + len(page)
-        oldest_ms = _post_ms(page)
+    combined, cursor = [], None
+    while len(combined) < max_offset:
+        rows, cursor = fetch(cursor)
+        if not rows:
+            return combined, True
+        combined.extend(rows)
+        oldest_ms = _post_ms(rows)
         if oldest_ms is not None and oldest_ms < cutoff_ms:
-            done = True
-            return False
-        return len(page) >= 25
-
-    take(0, fetch(0))
-    with ThreadPoolExecutor(max_workers=batch_size) as pool:
-        while not done and next_off < max_offset:
+            return combined, True
+        if not cursor:
+            return combined, True
+        if pause:
             _t.sleep(pause)
-            batch = [next_off + 25 * i for i in range(batch_size)]
-            pages = list(pool.map(fetch, batch))
-            for off, page in zip(batch, pages):
-                if not take(off, page):
-                    break
-    return combined, done or next_off < max_offset
+    return combined, False
+
+
+def page_at(host, offset, HTTPException):
+    """The archive page that starts `offset` posts in, for callers that page by post count
+    (the press, publication lookup). The cursor that continues at each count is remembered for
+    CURSOR_TTL, so a caller reading 0, 23, 48, ... costs one upstream page per call; an offset
+    with no remembered cursor is walked to from the start."""
+    import time as _t
+
+    def remember(at, cursor):
+        # an empty cursor marks the end of the archive, so the caller's last read is free
+        try:
+            results[f"cursor|{host}|{at}"] = {"at": _t.time(), "cursor": cursor or ""}
+        except Exception:
+            pass
+
+    def recalled(at):
+        try:
+            hit = results.get(f"cursor|{host}|{at}")
+        except Exception:
+            hit = None
+        return hit["cursor"] if hit and _t.time() - hit["at"] < CURSOR_TTL else None
+
+    cursor = recalled(offset) if offset else None
+    if offset and cursor == "":
+        return []
+    if offset == 0 or cursor:
+        rows, nxt = fetch_page(host, cursor, HTTPException)
+        remember(offset + len(rows), nxt)
+        return rows
+    seen, cursor = [], None
+    while len(seen) <= offset:
+        rows, cursor = fetch_page(host, cursor, HTTPException)
+        if not rows:
+            return []
+        seen.extend(rows)
+        remember(len(seen), cursor)
+        if not cursor:
+            break
+        _t.sleep(PAGE_PAUSE)
+    return seen[offset:offset + 25]
 
 
 def slim(p):
@@ -201,8 +228,12 @@ def slim(p):
     }
 
 
-def fetch_page(host, offset, HTTPException):
-    source = f"https://{host}/api/v1/archive?sort=new&offset={offset}&limit=25"
+def fetch_page(host, cursor, HTTPException):
+    """One archive page: (rows, next_cursor). Accepts the old list answer too (no next page)."""
+    query = {"sort": "new", "limit": "25"}
+    if cursor:
+        query["cursor"] = cursor
+    source = f"https://{host}/api/v1/archive?{urllib.parse.urlencode(query)}"
     req = urllib.request.Request(source, headers={
         "Accept": "application/json",
         "User-Agent": "Mozilla/5.0 inksheaf-archive-relay/1.0 (+https://inksheaf.com)",
@@ -237,9 +268,12 @@ def fetch_page(host, offset, HTTPException):
         value = json.loads(body)
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=502, detail="invalid upstream JSON") from exc
-    if not isinstance(value, list):
-        raise HTTPException(status_code=502, detail="invalid archive shape")
-    return value
+    if isinstance(value, list):
+        return value, None
+    if isinstance(value, dict) and isinstance(value.get("posts"), list):
+        nxt = value.get("nextCursor")
+        return value["posts"], (nxt if isinstance(nxt, str) and nxt else None)
+    raise HTTPException(status_code=502, detail="invalid archive shape")
 
 
 def sample_signature_ok(secret, host, slug, post_id, signature, now=None):
